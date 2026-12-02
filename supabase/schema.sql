@@ -276,3 +276,17 @@ begin
 end $$;
 alter table notifications_sent enable row level security; -- só a função de avisos (service role) acessa
 alter table app_keys enable row level security;           -- idem
+
+-- ---------- VENCIMENTO COMBINADO / MÊS NÃO COBRADO ----------
+create table if not exists due_dates (
+  id          bigint generated always as identity primary key,
+  owner       uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  client_id   bigint not null references clients(id) on delete cascade,
+  ref_mes     date not null,                    -- mês da mensalidade (dia 1)
+  dia         date,                             -- novo vencimento desse mês
+  isento      boolean not null default false,   -- não cobrar esse mês
+  unique (client_id, ref_mes)
+);
+alter table due_dates enable row level security;
+drop policy if exists "dono" on due_dates;
+create policy "dono" on due_dates for all using (owner = auth.uid()) with check (owner = auth.uid());

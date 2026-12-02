@@ -72,7 +72,7 @@ const db = {
 };
 
 /* ---------------- estado ---------------- */
-const S = { clients: [], schedule: [], posts: [], edits: [], visits: [], events: [], reminders: [], bills: [], tx: [], toggles: { daily: true, rem: true, late: true, bills: true, agenda: true, week: true } };
+const S = { clients: [], schedule: [], posts: [], edits: [], visits: [], events: [], reminders: [], bills: [], tx: [], dues: [], toggles: { daily: true, rem: true, late: true, bills: true, agenda: true, week: true } };
 async function loadAll() {
   const t = T();
   const [clients, schedule, posts, events, reminders, bills, tx, tg] = await Promise.all([
@@ -82,7 +82,8 @@ async function loadAll() {
   let edits = [], visits = [];
   try { edits = await db.list('edits', ['week_start', 'gte', iso(addDays(t.d, -200))]); } catch (e) { console.warn('tabela edits ainda não existe'); }
   try { visits = await db.list('visits', ['dia', 'gte', iso(addDays(t.d, -200))]); } catch (e) { console.warn('tabela visits ainda não existe'); }
-  Object.assign(S, { clients, schedule, posts, edits, visits, events, reminders, bills, tx });
+  let dues = []; try { dues = await db.list('due_dates'); } catch (e) { console.warn('tabela due_dates ainda não existe'); }
+  Object.assign(S, { clients, schedule, posts, edits, visits, events, reminders, bills, tx, dues });
   S.clients.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   if (tg) S.toggles = { ...S.toggles, ...tg };
 }
@@ -110,12 +111,38 @@ const pend = (c) => { const w = weekPosts(c); return Math.max(0, c.meta - w.done
 const ok = (c) => pend(c) === 0;
 const sing = (c) => c.tipo.replace(/s$/, '');
 function paidTx(c, mk) { mk = mk || T().mes; return S.tx.find((x) => x.tipo === 'entrada' && x.client_id === c.id && x.ref_mes === mk); }
+// Mensalidades: cada mês desde o cadastro gera uma cobrança. Ela fica em aberto até ser recebida
+// (mesmo que o mês vire). O vencimento de um mês pode ser trocado (cliente combinou outro dia)
+// ou o mês pode ser dispensado ("não cobrar"), pela tabela due_dates.
+const FIN_START = '2026-11-01';
+const monthDays = (mk) => { const d = parse(mk); return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(); };
+const dueOv = (c, mk) => S.dues.find((x) => x.client_id === c.id && x.ref_mes === mk);
+function dueDate(c, mk) { const o = dueOv(c, mk); return o && o.dia ? o.dia : mk.slice(0, 8) + pad(Math.min(c.venc, monthDays(mk))); }
+function firstMes(c) { const cm = c.created_at ? monthKey(new Date(c.created_at)) : FIN_START; return cm > FIN_START ? cm : FIN_START; }
+function charges(c) {
+  const t = T(), out = [];
+  for (let mk = firstMes(c); mk <= t.mes; mk = addMonths(mk, 1)) {
+    if (paidTx(c, mk)) continue;
+    const o = dueOv(c, mk); if (o && o.isento) continue;
+    const due = dueDate(c, mk);
+    out.push({ mk, due, late: due < t.iso, today: due === t.iso, moved: !!(o && o.dia) });
+  }
+  return out.sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : 0));
+}
+const owed = (c, f) => charges(c).filter(f).length * Number(c.valor || 0);
+const firstDue = (c) => (charges(c)[0] || { due: '9999' }).due;
+const mesNome = (mk) => MESES[parse(mk).getMonth()];
+function dl(s) { const d = parse(s); return 'dia ' + d.getDate() + (s.slice(0, 7) === T().iso.slice(0, 7) ? '' : '/' + pad(d.getMonth() + 1)); }
+const daysLate = (s) => Math.round((parse(T().iso) - parse(s)) / 864e5);
 function pay(c) {
-  const t = T(), p = paidTx(c);
-  if (p) return { k: 'green', txt: 'Pago', long: 'Pago dia ' + parse(p.data).getDate() };
-  if (t.day > c.venc) { const d = t.day - c.venc; return { k: 'red', txt: d + (d > 1 ? ' dias' : ' dia') + ' atrasado', long: `Venceu dia ${c.venc}, ${d} ${d > 1 ? 'dias' : 'dia'} atrasado` }; }
-  if (t.day === c.venc) return { k: 'orange', txt: 'Vence hoje', long: 'Vence hoje' };
-  return { k: '', txt: 'Dia ' + c.venc, long: 'Vence dia ' + c.venc };
+  const ch = charges(c), late = ch.filter((x) => x.late);
+  if (late.length > 1) return { k: 'red', txt: late.length + ' meses', long: `${late.length} meses atrasados (${fmt(late.length * c.valor)})` };
+  if (late.length) { const d = daysLate(late[0].due), ds = d + (d > 1 ? ' dias' : ' dia'); return { k: 'red', txt: ds + ' atrasado', long: `Venceu ${dl(late[0].due)}, ${ds} atrasado` }; }
+  if (!ch.length) { const p = paidTx(c); return p ? { k: 'green', txt: 'Pago', long: 'Pago ' + dl(p.data) } : { k: 'green', txt: 'Em dia', long: 'Nada em aberto' }; }
+  const o = ch[0];
+  if (o.today) return { k: 'orange', txt: 'Vence hoje', long: 'Vence hoje' };
+  const lbl = dl(o.due);
+  return { k: '', txt: cap(lbl), long: 'Vence ' + lbl + (o.moved ? ' (data combinada)' : '') };
 }
 const isLate = (c) => pay(c).k === 'red';
 function remOn(r, s) { const wd = parse(s).getDay(); return r.repetir === 'dia' || (r.repetir === 'semana' && r.weekday === wd) || (r.repetir === 'nunca' && r.dia === s); }
@@ -133,7 +160,7 @@ const txOf = (mk) => S.tx.filter((x) => x.data.slice(0, 7) === mk.slice(0, 7));
 const billPaid = (b, mk) => S.tx.find((x) => x.tipo === 'saida' && x.bill_id === b.id && x.ref_mes === (mk || T().mes));
 function notifs() {
   const t = T(), l = [];
-  if (!HIDE) S.clients.filter(isLate).forEach((c) => l.push({ t: c.name + ' não pagou', s: 'Venceu dia ' + c.venc + ', ' + fmt(c.valor), on: `openClient(${c.id})` }));
+  if (!HIDE) S.clients.filter(isLate).forEach((c) => l.push({ t: c.name + ' não pagou', s: pay(c).long, on: `openClient(${c.id})` }));
   remsOn(t.iso).filter((r) => !remDone(r)).forEach((r) => l.push({ t: r.titulo, s: 'Lembrete, hoje às ' + hm(r.hora), on: `openRem(${r.id})` }));
   S.bills.filter((b) => !billPaid(b) && b.dia >= t.day && b.dia - t.day <= 2).forEach((b) => l.push({ t: b.titulo + (b.dia === t.day ? ' vence hoje' : ' vence dia ' + b.dia), s: 'Conta fixa, ' + fmt2(b.valor), on: `openBill(${b.id})` }));
   eventsOn(t.iso).forEach((e) => l.push({ t: hm(e.hora) + ' · ' + e.c.name, s: e.titulo, on: `openClient(${e.c.id})` }));
@@ -272,8 +299,8 @@ function monthNav() {
 function finView() {
   const t = T(), cur = fMonth === t.mes, mt = txOf(fMonth), inc = mt.filter((x) => x.tipo === 'entrada'), out = mt.filter((x) => x.tipo === 'saida');
   const ti = sum(inc), to = sum(out), mname = MESES[parse(fMonth).getMonth()];
-  const late = S.clients.filter(isLate), open = S.clients.filter((c) => !paidTx(c) && !isLate(c));
-  const lv = sum(late), ov = sum(open), bOpen = S.bills.filter((b) => !billPaid(b)), bv = sum(bOpen);
+  const late = S.clients.filter(isLate), open = S.clients.filter((c) => !isLate(c) && charges(c).length);
+  const lv = S.clients.reduce((s, c) => s + owed(c, (x) => x.late), 0), ov = S.clients.reduce((s, c) => s + owed(c, (x) => !x.late), 0), bOpen = S.bills.filter((b) => !billPaid(b)), bv = sum(bOpen);
   const byDate = (a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : b.id - a.id);
   if (finSeg === 'resumo') {
     const cats = {}; out.forEach((x) => { cats[x.cat] = (cats[x.cat] || 0) + Number(x.valor); });
@@ -288,8 +315,8 @@ function finView() {
     return h;
   }
   if (finSeg === 'receber') {
-    return (late.length ? `<div class="gh"><h3>Atrasados <small>${fmt(lv)}</small></h3></div><div class="grp">${late.sort((a, b) => a.venc - b.venc).map((c) => cRow(c, true)).join('')}</div>` : '') +
-      `<div class="gh"><h3>A vencer <small>${fmt(ov)}</small></h3></div><div class="grp">${open.sort((a, b) => a.venc - b.venc).map((c) => cRow(c, true)).join('') || '<div class="empty">Ninguém pra receber este mês.</div>'}</div>` +
+    return (late.length ? `<div class="gh"><h3>Atrasados <small>${fmt(lv)}</small></h3></div><div class="grp">${late.sort((a, b) => (firstDue(a) < firstDue(b) ? -1 : 1)).map((c) => cRow(c, true)).join('')}</div>` : '') +
+      `<div class="gh"><h3>A vencer <small>${fmt(ov)}</small></h3></div><div class="grp">${open.sort((a, b) => (firstDue(a) < firstDue(b) ? -1 : 1)).map((c) => cRow(c, true)).join('') || '<div class="empty">Ninguém pra receber este mês.</div>'}</div>` +
       '<p class="cap">Toque no cliente pra marcar como recebido ou mandar a cobrança no WhatsApp.</p>';
   }
   if (finSeg === 'entradas') {
@@ -364,8 +391,8 @@ function openClient(id, fb) {
     `<div class="step"><h3><em style="background:var(--orange)">2</em>Edição</h3><small>${F.praEditar ? F.praEditar + ' pra editar' : 'tudo editado'}</small></div><div class="grp"><div class="slots">${se || '<span class="cap" style="padding:0">Nada gravado pra editar.</span>'}</div><div style="padding:10px 16px 16px"><button class="btn orange" style="margin:0;width:100%" onclick="markEdit(${id})">${SV.pen}Vídeo editado</button></div></div>` +
     `<div class="step"><h3><em style="background:var(--tint)">3</em>Postagem</h3><small>${w.done + w.sched} de ${c.meta}</small></div><div class="grp"><div class="slots">${sl}</div><p class="cap" style="padding:2px 16px 4px">${pd ? `Falta ${pd} pra fechar a semana.${F.prontos ? ' ' + Math.min(F.prontos, pd) + ' já pronto' + (Math.min(F.prontos, pd) > 1 ? 's' : '') + '.' : ''}` : 'Semana fechada!'}</p><div style="padding:6px 16px 4px"><button class="btn" style="margin:0;width:100%" onclick="markPost(${id},'postado')">${SV.playS}Postar</button></div><button class="small-link" onclick="markPost(${id},'agendado')">Marcar como programado</button></div>` +
     '<p class="cap">Marcou errado? Toque no quadrado pra desfazer.</p>' +
-    `<div class="gh"><h3>Pagamento de ${MESES[t.d.getMonth()]}</h3></div><div class="grp">${cell({ t: 'Mensalidade', r: fmt(c.valor) })}${cell({ t: 'Vencimento', r: 'Todo dia ' + c.venc })}${cell({ t: 'Situação', r: HIDE ? '•••' : p.long, rc: HIDE ? '' : p.k })}</div>` +
-    (paidTx(c) ? `<button class="btn gray" onclick="unpay(${id})">Desfazer pagamento</button>` : `<div class="row2"><button class="btn gray" onclick="cobrar(${id})">${c.phone ? 'Cobrar no WhatsApp' : 'Copiar cobrança'}</button><button class="btn green" onclick="receive(${id})">Recebi</button></div>`) +
+    `<div class="gh"><h3>Pagamento</h3></div><div class="grp">${cell({ t: 'Mensalidade', r: fmt(c.valor) })}${cell({ t: 'Vencimento', r: 'Todo dia ' + c.venc })}${cell({ t: 'Situação', r: HIDE ? '•••' : p.long, rc: HIDE ? '' : p.k })}</div>` +
+    payBlock(c) +
     `<div class="gh"><h3>Horários fixos</h3><button onclick="newEvent(${id})">Adicionar</button></div><div class="grp">${sch.map((x) => cell({ on: `openEvent('sch',${x.id})`, t: esc(x.titulo), s: `Toda ${WD[x.weekday]}, ${hm(x.hora)}` })).join('') || '<div class="empty">Nenhum horário fixo.</div>'}</div>` +
     `<button class="btn gray" onclick="newReminder('',${id})">Criar lembrete pra esse cliente</button>` +
     `<div class="gh"><h3>Relatórios</h3></div><div class="grp">${cell({ on: `openReport(${id})`, left: `<span class="ico" style="background:#0E1A3D">${SV.doc}</span>`, t: 'Relatório do mês', s: 'Gravados, editados, postados e estoque' })}</div><div style="height:10px"></div>`);
@@ -475,17 +502,97 @@ async function undoPost(id, status) {
   const last = l[l.length - 1];
   if (await act(async () => { await db.remove('posts', last.id); S.posts = S.posts.filter((p) => p.id !== last.id); })) openClient(id, fromBoard);
 }
-async function receive(id) {
-  const c = client(id), t = T();
-  const ok2 = await act(async () => { S.tx.push(await db.insert('transactions', { tipo: 'entrada', titulo: c.name, cat: 'Mensalidade', valor: c.valor, data: t.iso, client_id: id, ref_mes: t.mes })); });
-  if (ok2) { openClient(id, fromBoard); banner('Pagamento recebido', `${c.name}, ${fmt(c.valor)}. Já entrou nas Finanças.`); }
+function payBlock(c) {
+  if (HIDE) return '';
+  const id = c.id, ch = charges(c);
+  const recs = S.tx.filter((x) => x.tipo === 'entrada' && x.client_id === id).sort((a, b) => (String(b.ref_mes) > String(a.ref_mes) ? 1 : String(b.ref_mes) < String(a.ref_mes) ? -1 : b.data > a.data ? 1 : -1)).slice(0, 6);
+  const skip = S.dues.filter((x) => x.client_id === id && x.isento).sort((a, b) => (a.ref_mes < b.ref_mes ? 1 : -1));
+  let h = '';
+  if (ch.length) {
+    h += `<div class="gh"><h3>Em aberto <small>${fmt(ch.length * c.valor)}</small></h3></div><div class="grp">${ch.map((x) => cell({ on: `openCharge(${id},'${x.mk}')`, t: 'Mensalidade de ' + mesNome(x.mk), s: (x.late ? 'Venceu ' : 'Vence ') + dl(x.due) + (x.moved ? ' · data combinada' : '') + (x.late ? ', ' + daysLate(x.due) + (daysLate(x.due) > 1 ? ' dias' : ' dia') + ' atrasado' : ''), r: fmt(c.valor), rc: x.late ? 'red' : x.today ? 'orange' : '' })).join('')}</div>`;
+    h += `<div class="row2"><button class="btn gray" onclick="cobrar(${id})">${c.phone ? 'Cobrar no WhatsApp' : 'Copiar cobrança'}</button><button class="btn green" onclick="openReceive(${id})">Recebi</button></div>`;
+    h += '<p class="cap">Cliente combinou pagar outro dia? Toque no mês pra mudar o vencimento.</p>';
+  } else h += `<button class="btn gray" onclick="openReceive(${id})">Registrar pagamento adiantado</button>`;
+  if (recs.length || skip.length) h += `<div class="gh"><h3>Recebidos</h3></div><div class="grp">${recs.map((x) => cell({ on: `openPay(${x.id})`, t: 'Mensalidade de ' + (x.ref_mes ? mesNome(x.ref_mes) : '?'), s: 'Recebido ' + dl(x.data), r: fmt(x.valor), rc: 'green' })).join('')}${skip.map((x) => cell({ on: `askUnskip(${id},'${x.ref_mes}')`, t: 'Mensalidade de ' + mesNome(x.ref_mes), s: 'Não cobrado', r: '—' })).join('')}</div><p class="cap">Recebeu em outro dia? Toque no pagamento pra corrigir a data.</p>`;
+  return h;
 }
-async function unpay(id) {
-  const p = paidTx(client(id)); if (!p) return;
-  if (await act(async () => { await db.remove('transactions', p.id); S.tx = S.tx.filter((x) => x.id !== p.id); })) openClient(id, fromBoard);
+function monthOpts(c, sel) {
+  const t = T(), out = []; let mk = firstMes(c); if (sel && sel < mk) mk = sel;
+  for (; mk <= addMonths(t.mes, 1); mk = addMonths(mk, 1)) {
+    const d = parse(mk), pd = paidTx(c, mk), o = dueOv(c, mk);
+    const tag = mk === sel ? '' : pd ? ' (já pago)' : o && o.isento ? ' (não cobrado)' : '';
+    out.push(`<option value="${mk}"${mk === sel ? ' selected' : ''}>${cap(MESES[d.getMonth()])}${d.getFullYear() !== t.d.getFullYear() ? ' de ' + d.getFullYear() : ''}${tag}</option>`);
+  }
+  return out.join('');
 }
+function payForm(c, title, save, v, mk, dia, back) {
+  openSheet(sbar(['Cancelar', back], title, ['Salvar', save]) +
+    `<input class="money-in num" id="m_v" inputmode="decimal" placeholder="R$ 0,00" value="${v ? String(v).replace('.', ',') : ''}"><p class="money-cap">Valor recebido</p>` +
+    `<div class="grp" style="margin-top:16px"><div class="f"><label for="r_m">Mensalidade de</label><select id="r_m">${monthOpts(c, mk)}</select></div><div class="f"><label for="r_d">Dia que recebeu</label><input id="r_d" type="date" value="${dia}" max="${T().iso}"></div></div>` +
+    '<p class="cap">O pagamento vale pro mês escolhido, mesmo se chegou atrasado.</p>');
+}
+function openReceive(id, mk) {
+  const c = client(id), ch = charges(c), t = T();
+  if (!mk) mk = ch.length ? ch[0].mk : (paidTx(c, t.mes) ? addMonths(t.mes, 1) : t.mes);
+  payForm(c, 'Recebi', `saveReceive(${id},0)`, c.valor, mk, t.iso, `openClient(${id},fromBoardFlag())`);
+}
+function openPay(txId) {
+  const x = S.tx.find((y) => y.id === txId), c = x && client(x.client_id); if (!c) return;
+  payForm(c, 'Pagamento', `saveReceive(${c.id},${txId})`, x.valor, x.ref_mes || monthKey(parse(x.data)), x.data, `openClient(${c.id},fromBoardFlag())`);
+  $('sheet').insertAdjacentHTML('beforeend', `<button class="btn gray danger" onclick="unpay(${txId})">Desfazer pagamento</button>`);
+}
+function saveReceive(id, txId) {
+  const c = client(id), valor = money(val('m_v')); if (!valor) { $('m_v').focus(); return; }
+  const row = { tipo: 'entrada', titulo: c.name, cat: 'Mensalidade', valor, data: val('r_d') || T().iso, client_id: id, ref_mes: val('r_m') };
+  saving(async () => {
+    const ok2 = await act(async () => { if (txId) Object.assign(S.tx.find((x) => x.id === txId), await db.update('transactions', txId, row)); else S.tx.push(await db.insert('transactions', row)); },
+      [txId ? 'Pagamento corrigido' : 'Pagamento recebido', `${c.name}, mensalidade de ${mesNome(row.ref_mes)}. Já está nas Finanças.`]);
+    if (ok2) openClient(id, fromBoard);
+    return ok2;
+  });
+}
+async function unpay(txId) {
+  const x = S.tx.find((y) => y.id === txId); if (!x) return;
+  if (await act(async () => { await db.remove('transactions', txId); S.tx = S.tx.filter((y) => y.id !== txId); }, ['Pagamento desfeito', ''])) openClient(x.client_id, fromBoard);
+}
+function openCharge(id, mk) {
+  const c = client(id), o = dueOv(c, mk), due = dueDate(c, mk), late = due < T().iso, nm = mesNome(mk);
+  openSheet(sbar(['‹ Voltar', `openClient(${id},fromBoardFlag())`], 'Mensalidade de ' + nm) +
+    `<div class="grp" style="margin-top:6px">${cell({ t: 'Valor', r: fmt(c.valor) })}${cell({ t: 'Vencimento', r: cap(dl(due)) + (o && o.dia ? ' (combinado)' : ''), rc: late ? 'red' : '' })}</div>` +
+    `<div class="row2"><button class="btn gray" onclick="cobrar(${id})">Cobrar</button><button class="btn green" onclick="openReceive(${id},'${mk}')">Recebi</button></div>` +
+    `<div class="gh" style="padding-top:22px"><h3 style="font-size:17px">Vai pagar outro dia?</h3></div><div class="grp"><div class="f"><label for="dd">Novo vencimento</label><input id="dd" type="date" value="${due < T().iso ? T().iso : due}" min="${mk}"></div></div>` +
+    `<button class="btn" onclick="saveDue(${id},'${mk}')">Mudar vencimento de ${nm}</button>` +
+    `<p class="cap">Muda só ${nm}. Os outros meses continuam vencendo todo dia ${c.venc}.</p>` +
+    (o && o.dia ? `<button class="btn gray" onclick="resetDue(${id},'${mk}')">Voltar pro dia ${c.venc}</button>` : '') +
+    `<button class="small-link" onclick="editClient(${id})">Mudar o dia de vencimento de todo mês</button>` +
+    `<button class="btn gray danger" onclick="askSkip(${id},'${mk}')">Não cobrar ${nm}</button><p class="cap">Use se já tinha recebido antes de usar o app ou se esse mês não vai ser cobrado.</p>`);
+}
+async function setDue(id, mk, patch, msg) {
+  const c = client(id), o = dueOv(c, mk);
+  const ok2 = await act(async () => {
+    if (o) Object.assign(o, await db.update('due_dates', o.id, patch));
+    else S.dues.push(await db.insert('due_dates', { client_id: id, ref_mes: mk, ...patch }));
+  }, msg);
+  if (ok2) openClient(id, fromBoard);
+}
+function saveDue(id, mk) {
+  const d = val('dd'); if (!d) { $('dd').focus(); return; }
+  setDue(id, mk, { dia: d, isento: false }, ['Vencimento mudado', `${client(id).name}: ${mesNome(mk)} agora vence ${dl(d)}.`]);
+}
+async function resetDue(id, mk) {
+  const o = dueOv(client(id), mk); if (!o) return;
+  if (await act(async () => { await db.remove('due_dates', o.id); S.dues = S.dues.filter((x) => x !== o); }, ['Pronto', `Voltou pro vencimento normal.`])) openClient(id, fromBoard);
+}
+function askSkip(id, mk) { confirmSheet(`Não cobrar ${mesNome(mk)}?`, `${esc(client(id).name)} sai da lista de quem não pagou em ${mesNome(mk)}. Dá pra desfazer depois.`, 'Não cobrar', `skipCharge(${id},'${mk}')`, `openCharge(${id},'${mk}')`); }
+function skipCharge(id, mk) { setDue(id, mk, { isento: true, dia: null }, ['Mês não cobrado', `${client(id).name}, ${mesNome(mk)}.`]); }
+function askUnskip(id, mk) { confirmSheet(`Voltar a cobrar ${mesNome(mk)}?`, `${esc(client(id).name)} volta pra lista de mensalidades em aberto.`, 'Voltar a cobrar', `resetDue(${id},'${mk}')`, `openClient(${id},fromBoardFlag())`); }
 function cobrar(id) {
-  const c = client(id), msg = `Oi! Passando pra lembrar da mensalidade da Impulse Media (${fmtReal(c.valor)}), com vencimento no dia ${c.venc}. Qualquer coisa me chama!`;
+  const c = client(id), ch = charges(c), ms = ch.map((x) => mesNome(x.mk));
+  const lista = ms.length > 1 ? ms.slice(0, -1).join(', ') + ' e ' + ms[ms.length - 1] : ms[0];
+  const msg = ch.length > 1
+    ? `Oi! Passando pra lembrar das mensalidades da Impulse Media de ${lista} (${fmtReal(c.valor * ch.length)} no total). Qualquer coisa me chama!`
+    : ch.length ? `Oi! Passando pra lembrar da mensalidade da Impulse Media de ${lista} (${fmtReal(c.valor)}), com vencimento ${dl(ch[0].due)}. Qualquer coisa me chama!`
+      : `Oi! Passando pra lembrar da mensalidade da Impulse Media (${fmtReal(c.valor)}), que vence todo dia ${c.venc}. Qualquer coisa me chama!`;
   const digits = String(c.phone || '').replace(/\D/g, '');
   if (digits) { const n = digits.length <= 11 ? '55' + digits : digits; window.location.href = `https://wa.me/${n}?text=${encodeURIComponent(msg)}`; return; }
   try { navigator.clipboard.writeText(msg).then(() => banner('Cobrança copiada', 'Cole no WhatsApp do cliente.'), () => banner('Não deu pra copiar', 'Cadastre o WhatsApp do cliente em Editar.')); } catch (e) { banner('Não deu pra copiar', 'Cadastre o WhatsApp do cliente em Editar.'); }
@@ -518,7 +625,7 @@ function editClient(id) { openSheet(sbar(['Cancelar', `openClient(${id})`], 'Edi
 function askDelClient(id) { confirmSheet('Apagar ' + esc(client(id).name) + '?', 'Some também os posts e horários dele. Os pagamentos já recebidos continuam nas Finanças.', 'Apagar cliente', `delClient(${id})`, `editClient(${id})`); }
 async function delClient(id) {
   const n = client(id).name;
-  if (await act(async () => { await db.remove('clients', id); S.clients = S.clients.filter((c) => c.id !== id); S.schedule = S.schedule.filter((x) => x.client_id !== id); S.posts = S.posts.filter((x) => x.client_id !== id); S.edits = S.edits.filter((x) => x.client_id !== id); S.visits = S.visits.filter((x) => x.client_id !== id); S.events = S.events.filter((x) => x.client_id !== id); S.tx.forEach((x) => { if (x.client_id === id) x.client_id = null; }); }, ['Cliente apagado', n])) closeSheet();
+  if (await act(async () => { await db.remove('clients', id); S.clients = S.clients.filter((c) => c.id !== id); S.schedule = S.schedule.filter((x) => x.client_id !== id); S.posts = S.posts.filter((x) => x.client_id !== id); S.edits = S.edits.filter((x) => x.client_id !== id); S.visits = S.visits.filter((x) => x.client_id !== id); S.events = S.events.filter((x) => x.client_id !== id); S.dues = S.dues.filter((x) => x.client_id !== id); S.tx.forEach((x) => { if (x.client_id === id) x.client_id = null; }); }, ['Cliente apagado', n])) closeSheet();
 }
 
 /* lembretes */
@@ -612,7 +719,7 @@ function moneyForm(title, save, v, t, cats, cat, extra, back) {
 function newTx(tipo) { moneyForm(tipo === 'entrada' ? 'Nova entrada' : 'Novo gasto', `saveTx('${tipo}',0)`, 0, '', tipo === 'entrada' ? INCATS : SPENDCATS, tipo === 'entrada' ? 'Job avulso' : 'Ferramentas', `<div class="f"><label for="m_d">Data</label><input id="m_d" type="date" value="${T().iso}" max="${T().iso}"></div>`); }
 function openTx(id) {
   const x = S.tx.find((y) => y.id === id); if (!x) return;
-  if (x.client_id && client(x.client_id)) { openClient(x.client_id); return; }
+  if (x.client_id && client(x.client_id)) { openPay(id); return; }
   if (x.bill_id && S.bills.find((b) => b.id === x.bill_id)) { openBill(x.bill_id); return; }
   const list = x.tipo === 'entrada' ? INCATS.concat(INCATS.includes(x.cat) ? [] : [x.cat]) : SPENDCATS.concat(SPENDCATS.includes(x.cat) ? [] : [x.cat]);
   moneyForm(x.tipo === 'entrada' ? 'Entrada' : 'Gasto', `saveTx('${x.tipo}',${id})`, x.valor, x.titulo, list, x.cat, `<div class="f"><label for="m_d">Data</label><input id="m_d" type="date" value="${x.data}"></div>`);
@@ -782,7 +889,7 @@ async function boot() {
 function demoData() {
   const t = T(), ws = t.ws, mes = t.mes, prevMes = addMonths(mes, -1);
   const C = [['Rede Pop', 'redepop', 2, 'vídeos', 900, 5, '64999990001'], ['Bella Estética', 'bellaestetica', 3, 'posts', 700, 10, ''], ['Auto Peças Goiás', 'autopecasgoias', 2, 'vídeos', 800, 15, ''], ['Pizzaria Forno a Lenha', 'fornoalenha', 4, 'posts', 650, 20, ''], ['Clínica Sorriso', 'clinicasorriso', 2, 'posts', 1200, 5, ''], ['Academia Força Total', 'forcatotal', 3, 'vídeos', 750, 10, ''], ['Ótica Visão', 'oticavisao', 2, 'posts', 600, 25, ''], ['Doce Mel Confeitaria', 'docemel', 3, 'posts', 550, 1, '']];
-  const clients = C.map((c, i) => ({ id: i + 1, name: c[0], ig: c[1], meta: c[2], tipo: c[3], valor: c[4], venc: c[5], phone: c[6] }));
+  const clients = C.map((c, i) => ({ id: i + 1, name: c[0], ig: c[1], meta: c[2], tipo: c[3], valor: c[4], venc: c[5], phone: c[6], created_at: (i === 3 ? prevMes : mes) + 'T12:00:00' }));
   const posts = []; let pid = 1; [[1, 1, 0], [2, 3, 0], [3, 0, 1], [4, 2, 2], [5, 2, 0], [6, 1, 1], [7, 2, 0], [8, 1, 0]].forEach(([cid, d, s]) => { for (let i = 0; i < d; i++) posts.push({ id: pid++, client_id: cid, week_start: ws, status: 'postado' }); for (let i = 0; i < s; i++) posts.push({ id: pid++, client_id: cid, week_start: ws, status: 'agendado' }); });
   const tx = []; let tid = 1; const dd = (n) => iso(new Date(t.d.getFullYear(), t.d.getMonth(), Math.min(n, t.day)));
   [2, 5, 8].forEach((cid) => { const c = clients[cid - 1]; tx.push({ id: tid++, tipo: 'entrada', titulo: c.name, cat: 'Mensalidade', valor: c.valor, data: dd(c.venc), client_id: cid, ref_mes: mes }); });
@@ -797,12 +904,12 @@ function demoData() {
     events: [],
     reminders: [{ id: 1, titulo: 'Postar vídeo da Rede Pop', client_id: 1, repetir: 'nunca', dia: iso(addDays(t.d, 1)), hora: '09:00', feito: false }, { id: 2, titulo: 'Mandar roteiro pra Clínica Sorriso', client_id: 5, repetir: 'nunca', dia: t.iso, hora: '14:00', feito: false }, { id: 3, titulo: 'Stories da Bella Estética', client_id: 2, repetir: 'dia', hora: '10:00', feito: false }, { id: 4, titulo: 'Planejar conteúdo da semana', client_id: null, repetir: 'semana', weekday: 1, hora: '08:00', feito: false }],
     bills: [{ id: 1, titulo: 'Canva Pro', cat: 'Ferramentas', valor: 34.9, dia: 12 }, { id: 2, titulo: 'Internet', cat: 'Contas', valor: 99.9, dia: 10 }, { id: 3, titulo: 'DAS do MEI', cat: 'Impostos', valor: 76.6, dia: 20 }],
-    transactions: tx, settings: null
+    transactions: tx, due_dates: [], settings: null
   };
 }
 
 /* expõe as funções usadas nos botões */
-Object.assign(window, { toggleHide, newPasswordSheet, markEdit, undoEdit, newVisit, saveVisit, openVisit, delVisit, openReport, rMonthGet, makePDF, fromBoardFlag, go, render, drawCList, openBoard, openClient, markPost, undoPost, receive, unpay, cobrar, newClient, saveClient, editClient, askDelClient, delClient, toggleRem, openRem, delRem, newReminder, remRepChange, saveRem, openEvent, delEvent, newEvent, saveEv, pickCat, newTx, openTx, saveTx, delTx, newBill, openBill, saveBill, toggleBill, delBill, openNotifs, openSettings, setTheme, setToggle, enablePush, testPush, closeSheet, doLogin, forgot, savePassword, logout, T, iso, parse, addDays, addMonths, monthKey });
+Object.assign(window, { toggleHide, newPasswordSheet, markEdit, undoEdit, newVisit, saveVisit, openVisit, delVisit, openReport, rMonthGet, makePDF, fromBoardFlag, go, render, drawCList, openBoard, openClient, markPost, undoPost, openReceive, openPay, saveReceive, unpay, openCharge, saveDue, resetDue, askSkip, skipCharge, askUnskip, cobrar, newClient, saveClient, editClient, askDelClient, delClient, toggleRem, openRem, delRem, newReminder, remRepChange, saveRem, openEvent, delEvent, newEvent, saveEv, pickCat, newTx, openTx, saveTx, delTx, newBill, openBill, saveBill, toggleBill, delBill, openNotifs, openSettings, setTheme, setToggle, enablePush, testPush, closeSheet, doLogin, forgot, savePassword, logout, T, iso, parse, addDays, addMonths, monthKey });
 Object.defineProperty(window, 'cFilter', { get: () => cFilter, set: (v) => { cFilter = v; } });
 Object.defineProperty(window, 'cQuery', { get: () => cQuery, set: (v) => { cQuery = v; } });
 Object.defineProperty(window, 'aDay', { get: () => aDay, set: (v) => { aDay = v; } });

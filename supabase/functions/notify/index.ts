@@ -30,6 +30,9 @@ const isoAdd = (iso: string, days: number) => { const d = new Date(iso + "T12:00
 const monthKey = (y: number, m: number) => `${y}-${String(m + 1).padStart(2, "0")}-01`;
 const weekStart = (iso: string) => { const d = new Date(iso + "T12:00:00Z"); const w = d.getUTCDay(); d.setUTCDate(d.getUTCDate() - ((w + 6) % 7)); return d.toISOString().slice(0, 10); };
 const due = (now: number, at: number) => now >= at && now - at < WINDOW_MIN;
+const addM = (mk: string, n: number) => { const d = new Date(mk + "T12:00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 8) + "01"; };
+const monthDays = (mk: string) => { const d = new Date(mk + "T12:00:00Z"); d.setUTCMonth(d.getUTCMonth() + 1, 0); return d.getUTCDate(); };
+const FIN_START = "2026-11-01"; // começo do controle de mensalidades
 const brl = (v: number) => "R$ " + Number(v).toLocaleString("pt-BR", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 });
 
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info", "Access-Control-Allow-Methods": "POST, OPTIONS" };
@@ -80,14 +83,29 @@ Deno.serve(async (req) => {
 
   for (const owner of owners) {
     const q = (t: string) => sb.from(t).select("*").eq("owner", owner);
-    const [cl, sc, ev, rm, bl, tx, ps, st] = await Promise.all([
+    const [cl, sc, ev, rm, bl, txa, ps, st, du] = await Promise.all([
       q("clients"), q("client_schedule"), q("events").eq("dia", now.iso), q("reminders"),
-      q("bills"), q("transactions").eq("ref_mes", mes), q("posts").eq("week_start", ws), q("settings"),
+      q("bills"), q("transactions").gte("ref_mes", FIN_START), q("posts").eq("week_start", ws), q("settings"), q("due_dates"),
     ]);
+    const tx = { data: (txa.data || []).filter((t) => t.ref_mes === mes) };
+    const dues = du.data || [];
     const clients = cl.data || [], tg = st.data?.[0]?.toggles || {};
     const on = (k: string) => tg[k] !== false;
     const cname = (id: number) => clients.find((c) => c.id === id)?.name || "";
-    const paid = (cid: number) => (tx.data || []).some((t) => t.tipo === "entrada" && t.client_id === cid);
+    // mensalidades em aberto (iguais às do app): cada mês desde o cadastro até agora, que não foi pago nem dispensado
+    const paidM = (cid: number, mk: string) => (txa.data || []).some((t) => t.tipo === "entrada" && t.client_id === cid && t.ref_mes === mk);
+    const firstMes = (c: { created_at?: string }) => { const cm = c.created_at ? new Date(Date.parse(c.created_at) - 3 * 3600 * 1000).toISOString().slice(0, 8) + "01" : FIN_START; return cm > FIN_START ? cm : FIN_START; };
+    const open = (c: { id: number; venc: number; created_at?: string }) => {
+      const out: { mk: string; due: string }[] = [];
+      for (let mk = firstMes(c); mk <= mes; mk = addM(mk, 1)) {
+        if (paidM(c.id, mk)) continue;
+        const o = dues.find((x) => x.client_id === c.id && x.ref_mes === mk);
+        if (o?.isento) continue;
+        out.push({ mk, due: o?.dia || mk.slice(0, 8) + String(Math.min(c.venc, monthDays(mk))).padStart(2, "0") });
+      }
+      return out;
+    };
+    const ontem = isoAdd(now.iso, -1);
     const billPaid = (bid: number) => (tx.data || []).some((t) => t.tipo === "saida" && t.bill_id === bid);
     const msgs: { key: string; title: string; body: string }[] = [];
 
@@ -110,7 +128,7 @@ Deno.serve(async (req) => {
     // 3. Resumo do dia às 8h
     if (on("daily") && due(now.min, 8 * 60)) {
       const pend = clients.filter((c) => (ps.data || []).filter((p) => p.client_id === c.id).length < c.meta).length;
-      const late = clients.filter((c) => now.day > c.venc && !paid(c.id)).length;
+      const late = clients.filter((c) => open(c).some((x) => x.due < now.iso)).length;
       const lemb = (rm.data || []).filter((r) => (r.repetir === "dia" || (r.repetir === "semana" && r.weekday === now.wd) || (r.repetir === "nunca" && r.dia === now.iso && !r.feito))).length;
       const partes = [`${pend} cliente${pend !== 1 ? "s" : ""} com post faltando`, `${lemb} lembrete${lemb !== 1 ? "s" : ""} hoje`];
       if (late) partes.push(`${late} pagamento${late !== 1 ? "s" : ""} atrasado${late !== 1 ? "s" : ""}`);
@@ -118,8 +136,8 @@ Deno.serve(async (req) => {
     }
     // 4. Cliente não pagou (dia seguinte ao vencimento, 9h)
     if (on("late") && due(now.min, 9 * 60))
-      for (const c of clients.filter((c) => c.venc === now.day - 1 && !paid(c.id)))
-        msgs.push({ key: `late:${c.id}:${mes}`, title: `${c.name} não pagou`, body: `Venceu ontem, ${brl(c.valor)}.` });
+      for (const c of clients) for (const x of open(c).filter((x) => x.due === ontem))
+        msgs.push({ key: `late:${c.id}:${x.mk}:${x.due}`, title: `${c.name} não pagou`, body: `Venceu ontem, ${brl(c.valor)}.` });
     // 5. Conta fixa vence em 2 dias (9h)
     if (on("bills") && due(now.min, 9 * 60)) {
       const em2 = new Date(isoAdd(now.iso, 2) + "T12:00:00Z").getUTCDate();
