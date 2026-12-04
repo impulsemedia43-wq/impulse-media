@@ -517,7 +517,7 @@ function payBlock(c) {
   return h;
 }
 function monthOpts(c, sel) {
-  const t = T(), out = []; let mk = firstMes(c); if (sel && sel < mk) mk = sel;
+  const t = T(), out = []; let mk = addMonths(t.mes, -12); if (sel && sel < mk) mk = sel; // até 12 meses pra trás
   for (; mk <= addMonths(t.mes, 1); mk = addMonths(mk, 1)) {
     const d = parse(mk), pd = paidTx(c, mk), o = dueOv(c, mk);
     const tag = mk === sel ? '' : pd ? ' (já pago)' : o && o.isento ? ' (não cobrado)' : '';
